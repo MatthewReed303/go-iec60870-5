@@ -534,6 +534,14 @@ func WithASDUParams(p asdu.Params) Option
 
 WithASDUParams overrides the ASDU layout. IEC 60870-5-104 fixes it to [asdu.IEC104](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#IEC104), so this is only needed for non-conformant devices or to set the time zone of time tags with [asdu.Params.In](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#Params.In).
 
+#### func WithAllowedTypes
+
+```go
+func WithAllowedTypes(types ...asdu.TypeID) Option
+```
+
+WithAllowedTypes restricts what the client may send to the given type identifications: a request or [Client.Send](#func-client-send) of any other type fails with [iec104.ErrTypeNotAllowed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrTypeNotAllowed) before anything is sent, and each refusal is logged. It is a decision point for the operations the application sends, set in one place for every component that uses the client, and a table: called with no types it allows nothing. Without it every type is allowed. The list is copied; the APCI (STARTDT, STOPDT, TESTFR) and the key management of [WithSecurity](#func-withsecurity) are not restricted.
+
 #### func WithAutoStart
 
 ```go
@@ -640,7 +648,7 @@ WithSecurity applies the application-layer security of IEC 62351-5 (IEC TS 60870
 
 The clients of a [Group](#type-group) serve one controlled station and share one Endpoint: the station keeps one association per controlling station, and the connection with data transfer started carries it. Security can be combined with [WithTLS](#func-withtls).
 
-The endpoint tells its sec.Config.OnEvent of security events on the goroutine that drives it, the connection's. An OnEvent that does not return normally there is logged with its stack and closes the client, as for the [Handler](#type-handler): Connect, or the request in progress, fails with [iec104.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrClosed), and the state handler is told "disconnected" with an error that names it.
+The endpoint tells its sec.Config.OnEvent of security events on the goroutine that drives it, the connection's. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing.
 
 #### func WithStartHandler
 
