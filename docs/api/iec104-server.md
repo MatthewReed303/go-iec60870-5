@@ -34,6 +34,12 @@ const DefaultEventQueue = 1024
 DefaultEventQueue is the number of events a redundancy group buffers when [WithEventQueue](#func-witheventqueue) is not used.
 
 ```go
+const DefaultMaxPendingConnections = 64
+```
+
+DefaultMaxPendingConnections is the default of [WithMaxPendingConnections](#func-withmaxpendingconnections).
+
+```go
 const DefaultMaxTransfers = 16
 ```
 
@@ -82,7 +88,9 @@ type ConnectionEvent struct {
 	// lifetime, and zero for a rejected connection. It identifies one
 	// connection and is not a metric label.
 	SessionID uint64
-	// Remote is the network address of the controlling station.
+	// Remote is the network address of the controlling station; nil for
+	// [RejectAdmissionLimit] and [RejectSessionLimit], which report many
+	// connections at once.
 	Remote net.Addr
 	// Group is the redundancy group, empty when none was chosen.
 	Group string
@@ -451,13 +459,21 @@ func WithLogger(l iec60870.Logger) Option
 
 WithLogger sets the logger. Nil, the default, disables logging. A call of the logger that does not return normally loses its entry, which is written once more, with the value and the stack, through the logger's Errorf; the server and the session that logged go on.
 
+#### func WithMaxPendingConnections
+
+```go
+func WithMaxPendingConnections(n int) Option
+```
+
+WithMaxPendingConnections limits the number of accepted connections that have no session yet: in the filter of [WithAccept](#func-withaccept), the choice of the redundancy group, the TLS handshake ([WithTLS](#func-withtls)) or the certificate policy ([WithTLSCertPolicy](#func-withtlscertpolicy)). A connection is counted as it is accepted, before any of these runs, and its count is released when the goroutine that serves it until its session exists has ended, also when [Server.Close](#func-server-close) closed the connection meanwhile. A connection accepted while n are counted is closed at once, before any application code runs for it, and so is one that [WithMaxSessions](#func-withmaxsessions) would exceed with the counted ones; those are reported together, as one ConnectionRejected per batch with RejectAdmissionLimit or RejectSessionLimit, from a goroutine of their own. Zero means DefaultMaxPendingConnections.
+
 #### func WithMaxSessions
 
 ```go
 func WithMaxSessions(n int) Option
 ```
 
-WithMaxSessions limits the number of simultaneous connections. A connection whose TLS handshake ([WithTLS](#func-withtls)) is still in progress counts. Further connections are closed immediately after accept. Zero, the default, means no limit.
+WithMaxSessions limits the number of simultaneous connections. A connection that has no session yet ([WithMaxPendingConnections](#func-withmaxpendingconnections)) counts from the moment it is accepted, before the filter of [WithAccept](#func-withaccept) and the TLS handshake. Further connections are closed immediately after accept, reported in batches as RejectSessionLimit. Zero, the default, means no limit.
 
 #### func WithMetrics
 
@@ -508,6 +524,8 @@ A connection is bound to the association its first security message names once a
 With security, an ASDU that is not protected is discarded, the [Handler](#type-handler) sees only the verified application data, and what the station sends waits until the controlling station has established a session. A request that the roles of the association do not permit is answered with a negative confirmation with cause [asdu.CauseNotAuthorized](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/asdu#CauseNotAuthorized) before it reaches the Handler. Security can be combined with [WithTLS](#func-withtls).
 
 An association tells its sec.Config.OnEvent of security events on the goroutine of the session that drives it. OnEvent is an observation: one that panics is logged to sec.Config.Logger and changes nothing. One that ends its goroutine (runtime.Goexit) ends that session with [iec104.ErrCallbackExited](https://pkg.go.dev/github.com/otfabric/go-iec60870-5/iec104#ErrCallbackExited); the server goes on serving the others. The factory is given the group and the AIM, so an OnEvent made in it can key the events of its association.
+
+newEndpoint is called on a goroutine of its own, never under a lock of the server and never on a connection's goroutines, one call at a time per AIM and at most 8 calls at once per redundancy group; a message that names another AIM while 8 calls run is discarded. A connection waits for the call of its AIM at most for the link parameter t2 and only until it closes; then that message is discarded and the connection goes on. A call still running after t2 is abandoned: until it returns, a message that names its AIM is discarded at once, and the call keeps its place among the 8. What a call returns after every connection waiting for it has stopped waiting is discarded, and the AIM is made again when that station is heard next. Server.Close does not wait for newEndpoint. A newEndpoint that panics or ends its goroutine ends the sessions waiting for it. newEndpoint may call the server, Server.Close included.
 
 #### func WithStateHandler
 
@@ -646,7 +664,10 @@ const (
 	RejectNotAccepted RejectReason = iota + 1
 	// RejectNoGroup: no redundancy group allows the address.
 	RejectNoGroup
-	// RejectSessionLimit: [WithMaxSessions] was reached.
+	// RejectSessionLimit: [WithMaxSessions] was reached; the connections
+	// were closed as they were accepted. One event reports every
+	// connection closed for it since the last one; Err says how many, and
+	// Remote is nil.
 	RejectSessionLimit
 	// RejectTLSHandshake: the TLS handshake failed or timed out (t0),
 	// including a refusal by a callback of the tls.Config such as
@@ -661,6 +682,11 @@ const (
 	// refused the connection after its handshake; Err wraps
 	// [iec104.ErrTLSCertificateRefused].
 	RejectTLSCertificate
+	// RejectAdmissionLimit: connections were closed as they were accepted
+	// because [WithMaxPendingConnections] was reached. One event reports
+	// every connection closed for it since the last one; Err says how
+	// many, and Remote is nil.
+	RejectAdmissionLimit
 )
 ```
 
@@ -741,7 +767,17 @@ type Server struct {
 	// leaves sessions when it ends or is closed, and live only when its
 	// last callback has returned.
 
-	// accepted, TLS handshake in progress
+	// admitting holds every accepted connection that has no session yet:
+	// counted in Serve before its goroutine starts (accept filter, group,
+	// TLS handshake, certificate policy) and released when that goroutine
+	// ends, also after Close, which closes these connections but does not
+	// wait for their goroutines.
+
+	// refusedPending and refusedSessions count the connections closed at
+	// the admission bound (WithMaxPendingConnections, WithMaxSessions)
+	// since the last report; reporting is set while the goroutine that
+	// reports them runs (one at most).
+
 	// watching holds the goroutines of the certificate policy
 	// (WithTLSCertPolicy), which Close waits for, unless it is called on
 	// one of them; one is added only under mu while the server is not

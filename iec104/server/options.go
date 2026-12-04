@@ -26,6 +26,7 @@ type options struct {
 	logger      iec60870.Logger
 	metrics     iec104.Metrics
 	maxSessions int
+	maxPending  int
 	groups      []RedundancyGroup
 	queueSize   int
 	commonAddrs map[asdu.CommonAddr]struct{}
@@ -131,11 +132,34 @@ func WithMetrics(m iec104.Metrics) Option {
 }
 
 // WithMaxSessions limits the number of simultaneous connections. A
-// connection whose TLS handshake ([WithTLS]) is still in progress counts.
-// Further connections are closed immediately after accept. Zero, the
-// default, means no limit.
+// connection that has no session yet ([WithMaxPendingConnections]) counts
+// from the moment it is accepted, before the filter of [WithAccept] and the
+// TLS handshake. Further connections are closed immediately after accept,
+// reported in batches as [RejectSessionLimit]. Zero, the default, means no
+// limit.
 func WithMaxSessions(n int) Option {
 	return func(o *options) { o.maxSessions = n }
+}
+
+// DefaultMaxPendingConnections is the default of
+// [WithMaxPendingConnections].
+const DefaultMaxPendingConnections = 64
+
+// WithMaxPendingConnections limits the number of accepted connections that
+// have no session yet: in the filter of [WithAccept], the choice of the
+// redundancy group, the TLS handshake ([WithTLS]) or the certificate
+// policy ([WithTLSCertPolicy]). A connection is counted as it is
+// accepted, before any of these runs, and its count is released when the
+// goroutine that serves it until its session exists has ended, also when
+// [Server.Close] closed the connection meanwhile. A connection accepted
+// while n are counted is closed at once, before any application code runs
+// for it, and so is one that [WithMaxSessions] would exceed with the
+// counted ones; those are reported together, as one ConnectionRejected
+// per batch with [RejectAdmissionLimit] or [RejectSessionLimit], from a
+// goroutine of their own.
+// Zero means [DefaultMaxPendingConnections].
+func WithMaxPendingConnections(n int) Option {
+	return func(o *options) { o.maxPending = n }
 }
 
 // WithCommonAddrs declares the common addresses this station answers to.
@@ -218,6 +242,20 @@ func WithStateHandler(f func(s *Session, state iec104.State, err error)) Option 
 // [iec104.ErrCallbackExited]; the server goes on serving the others. The
 // factory is given the group and the AIM, so an OnEvent made in it can
 // key the events of its association.
+//
+// newEndpoint is called on a goroutine of its own, never under a lock of
+// the server and never on a connection's goroutines, one call at a time
+// per AIM and at most 8 calls at once per redundancy group; a message that
+// names another AIM while 8 calls run is discarded. A connection waits for
+// the call of its AIM at most for the link parameter t2 and only until it
+// closes; then that message is discarded and the connection goes on. A
+// call still running after t2 is abandoned: until it returns, a message
+// that names its AIM is discarded at once, and the call keeps its place
+// among the 8. What a call returns after every connection waiting for it
+// has stopped waiting is discarded, and the AIM is made again when that
+// station is heard next. Server.Close does not wait for newEndpoint. A
+// newEndpoint that panics or ends its goroutine ends the sessions waiting
+// for it. newEndpoint may call the server, Server.Close included.
 func WithSecurity(newEndpoint func(group string, aim uint16) (*sec.Endpoint, error)) Option {
 	return func(o *options) { o.security = newEndpoint }
 }

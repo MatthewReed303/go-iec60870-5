@@ -410,7 +410,8 @@ var ErrServerClosed error
 | `WithCommonAddrs(...asdu.CommonAddr)` | all | Stations served; others get "unknown common address" (broadcast always passes) |
 | `WithRedundancyGroups(...RedundancyGroup)` | one group `default` for every client | Which clients form a redundancy group, of which one is started at a time; a client no group allows is turned away |
 | `WithEventQueue(int)` | 1024 | Events buffered per redundancy group; the oldest is dropped when full |
-| `WithMaxSessions(int)` | unlimited | Close connections beyond the limit on accept; TLS handshakes in progress count |
+| `WithMaxSessions(int)` | unlimited | Close connections beyond the limit on accept; connections without a session yet (accept filter, TLS handshake) count from accept; reported in batches as `RejectSessionLimit` |
+| `WithMaxPendingConnections(int)` | `DefaultMaxPendingConnections` (64) | Connections accepted but without a session yet (accept filter, group, TLS handshake, certificate policy); counted on accept, before the accept filter; beyond it a connection is closed at once and reported in batches as `RejectAdmissionLimit`; `Close` closes them and does not wait for the filter |
 | `WithAccept(func(net.Addr) bool)` | all | Filter connections by address before any exchange; asked once per connection; panic or `runtime.Goexit` rejects |
 | `WithAuthorizer(func(ctx, server.Request) error)` | none | Decision point for every ASDU before the `Handler` (after the IEC 62351-5 roles and `WithCommonAddrs`). nil allows; an error refuses with a negative confirmation, or as `*server.Refusal{Cause, Silent}` selects; a panic refuses that ASDU; a nil returned after the session ended refuses (`iec104.ErrDecisionEnded`). `Request{Session, Seq, ASDU}`, `ASDU` a copy. See [SECURITY.md](../../SECURITY.md#decision-points-sec-r02) |
 | `WithObserver(server.Observer{Connection, Request})` | none | Typed facts: `ConnectionEvent` (rejected with a `RejectReason`, opened, closed; keyed by `SessionID`) and `RequestEvent` (the `Outcome` of every ASDU, keyed by `SessionID` and `Seq`), on the goroutine named in [OBSERVABILITY.md](../../OBSERVABILITY.md#security-relevant-facts); a panic changes nothing |
@@ -815,7 +816,7 @@ type Config struct {
 	Roles                []AccessRole  // controlled: roles of the controlling station; nil: no access control
 	Reports              map[Stat]StatisticReport // controlled: statistics reported in M_IT_TB_1 (TS 5.4.2.3, 9.7)
 	OnEvent              func(Event)   // security events; must not block
-	Rand                 io.Reader     // nil: crypto/rand
+	Rand                 io.Reader     // nil: crypto/rand; a configured one is read off the lock into a pool, fails closed (ErrRandomSource)
 }
 
 type Settings struct {
@@ -824,14 +825,17 @@ type Settings struct {
 	RequestTimeout   time.Duration // controlled: wait for the next request, default 6s
 	KeyLifetime      time.Duration // default 24 h controlling, 48 h controlled (TS Table 9)
 	KeyUses          uint32        // default 65535 controlling, 131070 controlled
+	SaveTimeout      time.Duration // wait for KeyStore.Save, default 1s; past it the save is abandoned and the keys fenced
+	RandTimeout      time.Duration // wait for a configured Rand, default 1s; a later read is discarded
 }
 
 const DefaultReplyTimeout, DefaultMaxReplyTimeouts, DefaultRequestTimeout, DefaultKeyLifetime, DefaultKeyUses // the controlling station's
+const DefaultSaveTimeout, DefaultRandTimeout
 
 func New(cfg Config) (*Endpoint, error)            // loads cfg.Store
 
 func (e *Endpoint) Role() Role
-func (e *Endpoint) Status() Status                 // state, algorithms, remote certificate, last error; no keys
+func (e *Endpoint) Status() Status                 // state, algorithms, remote certificate, last error, store and random-source accounting; no keys
 func (e *Endpoint) Ready() bool                    // application data can be protected now
 func (e *Endpoint) Err() error                     // why the last procedure failed
 func (e *Endpoint) Statistics() Statistics         // the counters of IEC 62351-5
@@ -887,11 +891,18 @@ type Trust struct {
 
 type KeyStore interface {
 	Load() (s State, ok bool, err error)
-	Save(State) error
+	Save(State) error // off the Endpoint's lock, one at a time, waited for at most Settings.SaveTimeout
 }
-type MemoryStore struct{ /* zero value ready */ }
+type FencedKeyStore interface { // optional: a conditional write
+	KeyStore
+	SaveNewer(State) error // only if State.Generation is greater than the stored one, else ErrStaleState
+}
+type MemoryStore struct{ /* zero value ready; not a FencedKeyStore */ }
 type FileStore struct{ Path string } // JSON, mode 0600, written through a rename
-type State struct{ /* association IDs, algorithms, update keys, remote certificate, last session keys */ }
+type State struct{ /* association IDs, algorithms, update keys, remote certificate, last session keys, Generation */ }
+var ErrKeyStoreUncertain error // a key change discarded while a save's outcome is not known
+var ErrStaleState error        // what SaveNewer returns for a write that is not newer
+var ErrRandomSource error      // a message discarded, or a procedure failed, without random data from Config.Rand
 ```
 
 ### Algorithms, roles, statistics
@@ -924,7 +935,7 @@ type StatisticReport struct {
 	Threshold uint32   // growth since the last report; 0: DefaultThreshold
 }
 type Event struct {
-	Stat     Stat      // NumStats for a failure to save the association ("KEY_STORE_ERR")
+	Stat     Stat      // NumStats for KEY_STORE_ERR, KEY_STORE_UNCERTAIN, KEY_STORE_RECONCILED and RANDOM_SOURCE_ERR
 	Mnemonic string    // e.g. "KEY_AUTN_ERR"
 	Severity Severity  // Notice, Warning, Alarm
 	Count    uint32
