@@ -333,6 +333,8 @@ func New(rw io.ReadWriter, cfg Config) (*Client, error) {
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.closer = lifecycle.Closer{Tail: tail, Stop: c.stopParts, Inside: c.own, Drain: c.cfg.DrainTimeout}
+	c.closer.StopAside = c.running.Aside
+	c.closer.Prepare = func() { c.cancel() }
 	tail.Go(c.deliver)
 	tail.Go(c.run)
 	return c, nil
@@ -451,7 +453,8 @@ func (c *Client) AbandonedTotal() uint64 { return c.running.AbandonedTotal() }
 
 // Shutdown closes the client as [Client.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
-// OnDiscard included) only until ctx ends or Config.DrainTimeout passes.
+// OnDiscard included) and for the transport's Close only until ctx ends or
+// Config.DrainTimeout passes; the transport's Close is not counted.
 // It returns what Close returns, or, when either comes first, an
 // [iec60870.ShutdownError] that counts the
 // callbacks still running and wraps ctx's error (also logged at Warn): the

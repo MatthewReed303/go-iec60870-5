@@ -207,6 +207,8 @@ func New(rw io.ReadWriter, cfg Config) (*Server, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tail = lifecycle.NewTail(s.finish)
 	s.closer = lifecycle.Closer{Tail: s.tail, Stop: s.stopParts, Inside: s.own, Drain: s.cfg.DrainTimeout}
+	s.closer.StopAside = s.running.Aside
+	s.closer.Prepare = func() { s.cancel() }
 	lc := p.Link
 	if lc.Logger == nil {
 		lc.Logger = cfg.Logger
@@ -278,7 +280,8 @@ func (s *Server) AbandonedTotal() uint64 { return s.running.AbandonedTotal() }
 
 // Shutdown closes the server as [Server.Close] does, but waits for the
 // application's callbacks (those of Config, the link's OnFrame and
-// OnDiscard included) only until ctx ends or Config.DrainTimeout passes.
+// OnDiscard included) and for the transport's Close only until ctx ends or
+// Config.DrainTimeout passes; the transport's Close is not counted.
 // It returns what Close returns, or, when either comes first, an
 // [iec60870.ShutdownError] that counts the
 // callbacks still running and wraps ctx's error (also logged at Warn): the
