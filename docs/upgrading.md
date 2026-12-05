@@ -5,6 +5,26 @@ a `### Breaking` section in [RELEASE.md](../RELEASE.md).
 
 ## v0.22.0
 
+The IEC 101 client.
+
+- **A request whose frame a link response refused is held**
+  (`link.ErrNack`, `link.ErrNotFunctioning` or `link.ErrNotImplemented`
+  without `telecontrol.ErrNotSent`). Do not repeat it on that error: its
+  outcome comes through the Handler and `Config.OnEnded`. When that
+  outcome leaves it unknown (the abandon timeout), read the state of the
+  process before making it again:
+
+  ```go
+  err := c.Command(ctx, ca, cmd)
+  switch {
+  case errors.Is(err, telecontrol.ErrNotSent):
+      // Not transmitted: repeat it when the link is up again.
+  case errors.Is(err, link.ErrNack):
+      // Refused after its frame went out: it may still be confirmed.
+      // Do not repeat it; its outcome comes through Config.OnEnded.
+  }
+  ```
+
 Every client, server and group.
 
 - **`Close` waits for the application's callbacks at most the drain
